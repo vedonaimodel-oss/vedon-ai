@@ -1,0 +1,77 @@
+name: Build iPhone app
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ios.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Flutter
+        run: |
+          git clone --quiet --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Create the project
+        run: |
+          flutter create --org com.cvvtechnologies --project-name vedon --platforms ios --empty build_app
+          cp app/main.dart build_app/lib/main.dart
+          rm -rf build_app/test
+          cd build_app
+          flutter pub add "supabase_flutter:^2.8.0" http
+          plutil -replace CFBundleDisplayName -string "Vedon AI" ios/Runner/Info.plist
+          plutil -replace ITSAppUsesNonExemptEncryption -bool NO ios/Runner/Info.plist
+          grep -q "PRODUCT_BUNDLE_IDENTIFIER = com.cvvtechnologies.vedon;" ios/Runner.xcodeproj/project.pbxproj
+          python3 - <<'PY'
+          import json, pathlib, struct, zlib
+          d = pathlib.Path('ios/Runner/Assets.xcassets/AppIcon.appiconset')
+          for f in d.iterdir():
+              f.unlink()
+          N = 1024
+          P = [(256, 270), (400, 270), (512, 610), (624, 270), (768, 270), (580, 780), (444, 780)]
+          rows = bytearray()
+          for y in range(N):
+              cover = [0.0] * N
+              for s in range(4):
+                  yy = y + (s + 0.5) / 4
+                  xs = sorted(a[0] + (yy - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) for a, b in zip(P, P[1:] + P[:1]) if (a[1] <= yy) != (b[1] <= yy))
+                  for l, r in zip(xs[::2], xs[1::2]):
+                      for x in range(int(l), min(N, int(r) + 1)):
+                          cover[x] += max(0.0, min(r, x + 1) - max(l, x)) / 4
+              rows.append(0)
+              for c in cover:
+                  rows += bytes(round(a + (b - a) * c) for a, b in ((184, 255), (29, 184), (43, 28)))
+          def chunk(t, b):
+              return struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b))
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', N, N, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b'')
+          (d / 'icon.png').write_bytes(png)
+          (d / 'Contents.json').write_text(json.dumps({'images': [{'filename': 'icon.png', 'idiom': 'universal', 'platform': 'ios', 'size': '1024x1024'}], 'info': {'author': 'xcode', 'version': 1}}))
+          PY
+      - name: Build
+        working-directory: build_app
+        run: |
+          flutter build ipa --release --no-codesign --build-name 1.0.${{ github.run_number }} --build-number ${{ github.run_number }}
+          ls build/ios/archive
+      - name: Sign and send to TestFlight
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: build_app
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in KEY_ID ISSUER_ID KEY_P8 TEAM_ID; do [ -n "${!v}" ] || { echo "Missing secret for $v"; exit 1; }; done
+          K="$RUNNER_TEMP/key.p8"
+          trap 'rm -f "$K"' EXIT
+          (umask 077; printf '%s\n' "$KEY_P8" > "$K")
+          plutil -create xml1 export.plist
+          plutil -insert method -string app-store-connect export.plist
+          plutil -insert destination -string upload export.plist
+          plutil -insert signingStyle -string automatic export.plist
+          plutil -insert teamID -string "$TEAM_ID" export.plist
+          xcodebuild -exportArchive -archivePath build/ios/archive/Runner.xcarchive -exportOptionsPlist export.plist -exportPath build/ios/ipa -allowProvisioningUpdates -authenticationKeyPath "$K" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
