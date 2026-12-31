@@ -1,0 +1,42 @@
+name: Build Android app
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/android.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Flutter
+        run: |
+          git clone --quiet --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Create the project
+        run: |
+          flutter create --org com.cvvtechnologies --project-name vedon --platforms android --empty build_app
+          cp app/main.dart build_app/lib/main.dart
+          rm -rf build_app/test
+          cd build_app
+          flutter pub add "supabase_flutter:^2.8.0" http
+          flutter pub add dev:flutter_lints || true
+          python3 ../app/setup.py
+      - name: Check the code
+        working-directory: build_app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: Build
+        working-directory: build_app
+        run: |
+          flutter build appbundle --release --build-name 1.0.${{ github.run_number }} --build-number ${{ github.run_number }}
+          cp build/app/outputs/bundle/release/app-release.aab ../vedon-unsigned.aab
+          cp pubspec.lock ../pubspec.lock
+      - name: Publish the unsigned build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum vedon-unsigned.aab | tee sha256.txt
+          gh release create "build-${{ github.run_number }}" vedon-unsigned.aab sha256.txt pubspec.lock --prerelease --title "Vedon AI build ${{ github.run_number }}" --notes "Unsigned build. It must be signed before Google Play accepts it."
